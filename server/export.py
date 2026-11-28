@@ -5,7 +5,7 @@ Displex: выгрузка данных для сайта apple-displex.ru → ht
 Только ЧТЕНИЕ данных ботов, ботов не трогает:
   used.json   ← /opt/displex-usedbot/data/state.json  (опубликованные б/у)
   new.json    ← /opt/displex-pricebot/data/pricebot.db через newtech.load_prices() (розница, наценка уже в цене)
-  repair.json ← лист «Сайт_Ремонт» публичной таблицы (gviz CSV)
+  repair.json ← лист «Сайт_Ремонт» публичной таблицы (CSV)
 
 Белый список полей: в JSON НЕ попадают IMEI/SN, ФИО, номер заказа, заметки CRM, закупочные цены и строки источника.
 Запуск: systemd-таймер раз в 2 минуты (venv usedbot).
@@ -32,6 +32,7 @@ CHECK = os.environ.get("DX_EXPORT_CHECK") == "1"   # проверка новой
 
 REPAIR_SHEET_ID = "1KmS3Z3HDfsBMgsD8eL148tdp_gS2BE-d4OmBWZJdu00"
 REPAIR_SHEET = "Сайт_Ремонт"
+REPAIR_SHEET_GID = "1878025541"
 TRADEIN_SHEET = "Сайт_TradeIn"
 
 sys.path.insert(0, str(USED_DIR))
@@ -241,14 +242,13 @@ REPAIR_HEAD = ["модель", "услуга", "вариант", "цена", "с
 
 
 def build_repair() -> dict | None:
-    url = (f"https://docs.google.com/spreadsheets/d/{REPAIR_SHEET_ID}/gviz/tq?tqx=out:csv&sheet="
-           + urllib.parse.quote(REPAIR_SHEET))
+    # Прямая выгрузка сохраняет текстовые статусы в столбце с числовыми ценами.
+    url = f"https://docs.google.com/spreadsheets/d/{REPAIR_SHEET_ID}/export?format=csv&gid={REPAIR_SHEET_GID}"
     with urllib.request.urlopen(url, timeout=20) as r:
-        text = r.read().decode("utf-8")
+        text = r.read().decode("utf-8-sig")
     rows = list(csv.reader(io.StringIO(text)))
     if len(rows) < 2:
         return None
-    # gviz при отсутствии листа молча отдаёт ПЕРВЫЙ лист таблицы — проверяем заголовки
     head = [c.strip().lower() for c in rows[0][:6]]
     if head != REPAIR_HEAD:
         raise ValueError(f"лист «{REPAIR_SHEET}» не найден или заголовки не совпадают: {rows[0][:6]}")
@@ -258,9 +258,17 @@ def build_repair() -> dict | None:
         d = dict(zip(REPAIR_COLS, (c.strip() for c in r)))
         if not d["model"] or not d["service"]:
             continue
-        p = re.sub(r"\D", "", d["price"])
-        d["price"] = int(p) if p else None          # None = «после диагностики» / «под заказ»
-        d["price_text"] = r[3].strip()
+        source_price = d["price"].lower()
+        numeric_price = re.sub(r"\s+", "", source_price)
+        d["price"] = None
+        d["price_text"] = ""
+        if d["service"] == "Ремонт платы (пайка)":
+            d["price_text"] = "после диагностики"
+        elif source_price in {"под заказ", "после диагностики"}:
+            d["price_text"] = source_price
+        elif numeric_price.isdecimal():
+            d["price"] = int(numeric_price)
+            d["price_text"] = source_price
         items.append(d)
     return {"updated": int(time.time()), "items": items}
 
