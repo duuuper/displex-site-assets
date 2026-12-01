@@ -2,8 +2,8 @@
 """
 Displex: выгрузка данных для сайта apple-displex.ru → https://displex.su/site/*.json
 
-Только ЧТЕНИЕ данных ботов, ботов не трогает:
-  used.json   ← /opt/displex-usedbot/data/state.json  (опубликованные б/у)
+Источники каталога:
+  used.json   ← одобренные б/у устройства Displex CRM
   new.json    ← /opt/displex-pricebot/data/pricebot.db через newtech.load_prices() (розница, наценка уже в цене)
   repair.json ← лист «Сайт_Ремонт» публичной таблицы (CSV)
 
@@ -20,13 +20,14 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 USED_DIR = Path("/opt/displex-usedbot")
 OUT = USED_DIR / "public" / "site"
-STATE = USED_DIR / "data" / "state.json"
+USED_CATALOG_URL = "https://crm.apple-displex.ru/api/feeds/site/used"
 PUBLIC_URL = "https://displex.su"
 CHECK = os.environ.get("DX_EXPORT_CHECK") == "1"   # проверка новой версии автообновлением: собрать всё, ничего не записывать
 
@@ -36,58 +37,7 @@ REPAIR_SHEET_GID = "1878025541"
 TRADEIN_SHEET = "Сайт_TradeIn"
 
 sys.path.insert(0, str(USED_DIR))
-import config  # noqa: E402  (usedbot: BRANCHES, CONDITIONS)
-
-BRANCHES = [{"id": i, "name": n, "hint": h, "phone": t} for i, (n, h, t) in enumerate(config.BRANCHES)]
-
-# Миниатюры фото б/у для сайта: оригиналы с камеры (до 4284×5712, несколько МБ) показываются в карточке шириной ~300 px.
-# Делаем копию 900 px по длинной стороне, JPEG ~80%, один раз на файл; лишние копии удаляем. Нет Pillow — сайт берёт оригиналы.
-PUBLIC_DIR = USED_DIR / "public"
-THUMBS = OUT / "thumbs"
-THUMB_PX, THUMB_Q = 900, 80
-try:
-    from PIL import Image, ImageOps  # noqa: E402
-except Exception:  # pragma: no cover
-    Image = None
-_thumbs_used: set[str] = set()
-
-
-def thumb(url: str) -> str:
-    """URL оригинала displex.su/media/... → URL миниатюры (или исходный URL, если сделать нельзя)."""
-    if Image is None or CHECK or not url.startswith(PUBLIC_URL + "/"):
-        return url
-    src = PUBLIC_DIR / urllib.parse.unquote(url[len(PUBLIC_URL) + 1:])
-    try:
-        st = src.stat()
-    except OSError:
-        return url
-    name = hashlib.sha1(f"{src}:{st.st_mtime_ns}".encode()).hexdigest()[:20] + ".jpg"
-    dst = THUMBS / name
-    _thumbs_used.add(name)
-    if not dst.exists():
-        try:
-            THUMBS.mkdir(parents=True, exist_ok=True)
-            with Image.open(src) as im:
-                im = ImageOps.exif_transpose(im).convert("RGB")
-                im.thumbnail((THUMB_PX, THUMB_PX), Image.LANCZOS)
-                tmp = dst.with_suffix(".tmp")
-                im.save(tmp, "JPEG", quality=THUMB_Q, optimize=True, progressive=True)
-                os.replace(tmp, dst)
-        except Exception as e:
-            print(f"миниатюра {src.name}: {type(e).__name__}: {e}", file=sys.stderr)
-            return url
-    return f"{PUBLIC_URL}/site/thumbs/{name}"
-
-
-def clean_thumbs() -> None:
-    if Image is None or CHECK or not THUMBS.is_dir() or not _thumbs_used:
-        return
-    for f in THUMBS.glob("*.jpg"):
-        if f.name not in _thumbs_used:
-            try:
-                f.unlink()
-            except OSError:
-                pass
+# newtech импортируется из USED_DIR в build_new().
 
 
 def write_json(name: str, data: dict) -> None:
@@ -122,43 +72,61 @@ def category(model: str, kind: str) -> str:
 
 
 # ── Б/у ──────────────────────────────────────────────────────────────────────
+def site_photo(url: str) -> str | None:
+    crm = urllib.parse.urlsplit(USED_CATALOG_URL)
+    photo = urllib.parse.urlsplit(url)
+    if ((photo.scheme, photo.netloc) != (crm.scheme, crm.netloc)
+            or not re.fullmatch(r"/api/feeds/photo/[\w-]+", photo.path)):
+        raise ValueError("Некорректный адрес фото CRM")
+    key = hashlib.sha256(url.encode()).hexdigest()[:32] + ".jpg"
+    target = OUT / "thumbs" / ("crm-" + key)
+    if not CHECK and not target.is_file():
+        try:
+            with urllib.request.urlopen(url, timeout=15) as response:
+                body = response.read(4 * 1024 * 1024 + 1)
+                if len(body) > 4 * 1024 * 1024 or not body.startswith(b"\xff\xd8") or not body.endswith(b"\xff\xd9"):
+                    raise ValueError("Некорректное изображение CRM")
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return None
+            raise
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_bytes(body)
+        os.replace(tmp, target)
+    return f"{PUBLIC_URL}/site/thumbs/{target.name}"
+
+
 def build_used() -> dict:
-    st = json.loads(STATE.read_text(encoding="utf-8"))
-    items = []
-    for oid, rec in (st.get("ls") or {}).items():
-        if rec.get("state") != "published":
-            continue
-        it = rec.get("item") or {}
-        if not it.get("price") or not rec.get("media"):
-            continue
-        cond = it.get("condition")
-        cond_label, cond_desc = config.CONDITIONS[cond] if isinstance(cond, int) and 0 <= cond < len(config.CONDITIONS) else ("", "")
-        br = it.get("branch")
-        cat = category(it.get("model", ""), it.get("kind", "phone"))
-        kit = [str(k) for k in (it.get("kit") or [])]
-        if cat != "iphone":   # в CRM у Mac/iPad/Watch пишут «Телефон» — на сайте это зарядка
-            kit = ["Зарядное устройство" if k.strip().lower() == "телефон" else k for k in kit]
-        items.append({
-            "id": pub_id(oid),
-            "cat": cat,
-            "model": it.get("model", ""),
-            "memory": it.get("memory", ""),
-            "color": it.get("color", ""),
-            "sim": it.get("sim", ""),
-            "battery": it.get("battery", ""),
-            "condition": cond_label,
-            "condition_desc": cond_desc,
-            "note": it.get("note", ""),            # публичное «Примечание для объявления» (как в посте)
-            "kit": kit,
-            "warranty": it.get("warranty", ""),
-            "price": int(it["price"]),
-            "branch": br if isinstance(br, int) else None,   # None = оба филиала
-            "photos": [thumb(u) for u in rec["media"] if isinstance(u, str) and u.startswith(PUBLIC_URL + "/media/")][:8],
-            "ts": int(rec.get("ts") or 0),
-        })
-    items.sort(key=lambda x: -x["ts"])
-    clean_thumbs()
-    return {"updated": int(time.time()), "branches": BRANCHES, "items": items}
+    with urllib.request.urlopen(USED_CATALOG_URL, timeout=20) as response:
+        data = json.load(response)
+    if (not isinstance(data, dict) or data.get("source") != "displex-crm"
+            or type(data.get("updated")) is not int or not isinstance(data.get("items"), list)
+            or not isinstance(data.get("branches"), list)):
+        raise ValueError("CRM вернула некорректный каталог б/у")
+    # Публикуем только поля витрины. Пустой валидный список снимает все карточки.
+    fields = ("id", "cat", "model", "memory", "color", "sim", "battery", "condition",
+              "condition_desc", "note", "kit", "warranty", "price", "branch", "photos", "ts")
+    items = [{k: row[k] for k in fields} for row in data["items"]]
+    if any(not isinstance(row["model"], str) or not row["model"].strip()
+           or not isinstance(row["photos"], list) or not isinstance(row["kit"], list)
+           or not isinstance(row["id"], str) or not re.fullmatch(r"crm-u-[0-9]+", row["id"])
+           or not isinstance(row["price"], (int, float)) or row["price"] <= 0 for row in items):
+        raise ValueError("Выгрузка CRM содержит повреждённую карточку")
+    branches = [{k: b[k] for k in ("id", "name", "hint", "phone")} for b in data["branches"]]
+    for row in items:
+        row["photos"] = [cached for url in row["photos"] if (cached := site_photo(url))]
+    return {"source": "displex-crm", "updated": data["updated"], "branches": branches, "items": items}
+
+
+def keep_crm_snapshot() -> None:
+    """При сбое после переключения можно сохранить только предыдущую CRM-выгрузку."""
+    try:
+        previous = json.loads((OUT / "used.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = None
+    if not isinstance(previous, dict) or previous.get("source") != "displex-crm":
+        write_json("used.json", {"source": "displex-crm", "updated": 0, "branches": [], "items": []})
 
 
 # ── Новая техника ────────────────────────────────────────────────────────────
@@ -317,6 +285,8 @@ def main() -> int:
             print(f"{name}: {len(data['items'])} позиций")
         except Exception as e:  # один источник упал — остальные пишем, старый файл остаётся
             errors += 1
+            if name == "used.json" and not CHECK:
+                keep_crm_snapshot()
             print(f"{name}: ОШИБКА {type(e).__name__}: {e}", file=sys.stderr)
     return 1 if errors == 4 else 0
 
